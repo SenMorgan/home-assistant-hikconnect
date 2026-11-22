@@ -57,7 +57,7 @@ STALE_AFTER = max(90, 3 * SNAPSHOT_MIN_INTERVAL)  # seconds
 
 
 class _Snapshot:
-    """Still image state of one channel."""
+    """Still image of one channel, shared by its entities (one cloud capture for all)."""
 
     def __init__(self) -> None:
         self.lock = asyncio.Lock()
@@ -118,18 +118,23 @@ async def async_setup_entry(
     verification_code = entry.options.get("verification_code") or None
     verification_codes = entry.options.get("verification_codes", {})
 
-    new_entities = [
-        HikConnectCamera(
-            api,
-            entry.entry_id,
-            device_info,
-            camera_info,
-            verification_codes.get(device_info["serial"]) or verification_code,
-        )
-        for device_info in coordinator.data
-        for camera_info in device_info["cameras"]
-        if camera_info["is_shown"]
-    ]
+    # Two entities per channel sharing one still image: the original one streams the
+    # sub-stream (CIF, tens of kbit/s), which works over uplinks too slow for the main
+    # stream; "<name> Main Stream" streams the main one.
+    new_entities = []
+    for device_info in coordinator.data:
+        for camera_info in device_info["cameras"]:
+            if not camera_info["is_shown"]:
+                continue
+            shared = _Snapshot()
+            for main_stream in (False, True):
+                new_entities.append(
+                    HikConnectCamera(
+                        api, entry.entry_id, device_info, camera_info,
+                        verification_codes.get(device_info["serial"]) or verification_code,
+                        main_stream, shared,
+                    )
+                )
     data["cameras"] = {camera.stream_path: camera for camera in new_entities}
     # drop cameras of channels skipped by the coordinator, registered by previous versions
     registry = er.async_get(hass)
@@ -175,15 +180,21 @@ class HikConnectCamera(Camera):
         device_info: dict,
         camera_info: dict,
         verification_code: str | None,
+        main_stream: bool = False,
+        shared: _Snapshot | None = None,
     ):
         super().__init__()
+        self._main_stream = main_stream
         self._api = api
         self._device_info = device_info
         self._camera_info = camera_info
         self._verification_code = verification_code
-        self._shared = _Snapshot()
+        self._shared = shared or _Snapshot()
         self.token = secrets.token_urlsafe()
-        self.stream_path = f"{entry_id}/{device_info['serial']}/{camera_info['channel_number']}"
+        suffix = "m" if main_stream else ""
+        self.stream_path = (
+            f"{entry_id}/{device_info['serial']}/{camera_info['channel_number']}{suffix}"
+        )
         self._queues: set[asyncio.Queue] = set()
         self._producer: asyncio.Task | None = None
         self.parameter_sets: dict[int, bytes] = {}
@@ -206,10 +217,10 @@ class HikConnectCamera(Camera):
             self._attr_camera_entity_capabilities = CameraEntityCapabilities(
                 two_way_audio=self.supports_talk
             )
-        self._attr_name = camera_info["name"]
+        self._attr_name = camera_info["name"] + (" Main Stream" if main_stream else "")
         self._attr_unique_id = "-".join(
             (DOMAIN, device_info["id"], camera_info["id"], "camera")
-        )
+        ) + ("-main" if main_stream else "")
         # cameras with locks have their own HA device, see __init__.py
         if device_info["locks"].get(camera_info["channel_number"], 0):
             identifier = device_info["id"] + "-" + camera_info["id"]
@@ -221,6 +232,7 @@ class HikConnectCamera(Camera):
     def extra_state_attributes(self) -> dict:
         snap = self._shared
         return {
+            "stream": "main" if self._main_stream else "sub",
             # wall clock of the last successful capture
             "snapshot_time": (
                 time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(snap.ok_wall))
@@ -318,7 +330,7 @@ class HikConnectCamera(Camera):
             async for frame in self._api.live_stream(
                 self._device_info["serial"],
                 self._camera_info["channel_number"],
-                main_stream=True,
+                main_stream=self._main_stream,
                 verification_code=self._verification_code,
             ):
                 count += 1
