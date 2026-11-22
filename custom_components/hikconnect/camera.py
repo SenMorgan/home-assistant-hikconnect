@@ -26,9 +26,11 @@ except ImportError:  # HA < 2026.11, no two-way audio
     CameraEntityCapabilities = None
 
 # Every snapshot makes the device capture and upload a new image, the official app
-# does it at most once per 10 minutes. Don't let the frontend (refreshing every 10 s)
-# hammer the cloud.
-SNAPSHOT_MIN_INTERVAL = 60  # seconds
+# does it at most once per 10 minutes. Upstream caps it at 60 s; this fork captures
+# every 10 s for fresher still images where live view is unreliable (one capture per
+# channel at a time, 2.6-5.5 s each). Go back to 60 if the cloud starts refusing
+# captures ("No snapshot of ..." warnings while the device is online).
+SNAPSHOT_MIN_INTERVAL = 10  # seconds
 # HA waits 10 s for a still image. Some devices answer the capture slowly or never
 # (DS-KD8003, issue #6). An NVR behind a slow uplink needs 2.6-5.5 s per capture,
 # 5 s cut ~40 % of them, so use nearly all of HA's time for the capture itself.
