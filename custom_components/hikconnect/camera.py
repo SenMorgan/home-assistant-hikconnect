@@ -54,6 +54,10 @@ TALK_CODECS = {1: "PCMU", 2: "PCMA"}
 # No successful capture for this long means the device is unreachable. The still image
 # is then the last one dimmed with "NO SIGNAL", so a frozen image never looks live.
 STALE_AFTER = max(90, 3 * SNAPSHOT_MIN_INTERVAL)  # seconds
+# Devices sending H.265 only cannot be played by clients without HEVC support. A third
+# entity per channel streams the sub-stream transcoded to H.264 by HA's built-in go2rtc
+# (API on a unix socket, RTSP restream on localhost), registered on every stream request.
+GO2RTC_RTSP = "rtsp://127.0.0.1:18554"
 
 
 class _Snapshot:
@@ -118,23 +122,29 @@ async def async_setup_entry(
     verification_code = entry.options.get("verification_code") or None
     verification_codes = entry.options.get("verification_codes", {})
 
-    # Two entities per channel sharing one still image: the original one streams the
+    # Three entities per channel sharing one still image: the original one streams the
     # sub-stream (CIF, tens of kbit/s), which works over uplinks too slow for the main
-    # stream; "<name> Main Stream" streams the main one.
+    # stream; "<name> Main Stream" streams the main one; "<name> Sub Stream H264" the
+    # sub-stream transcoded to H.264.
     new_entities = []
     for device_info in coordinator.data:
         for camera_info in device_info["cameras"]:
             if not camera_info["is_shown"]:
                 continue
             shared = _Snapshot()
-            for main_stream in (False, True):
-                new_entities.append(
-                    HikConnectCamera(
-                        api, entry.entry_id, device_info, camera_info,
-                        verification_codes.get(device_info["serial"]) or verification_code,
-                        main_stream, shared,
-                    )
+            sub, main = (
+                HikConnectCamera(
+                    api, entry.entry_id, device_info, camera_info,
+                    verification_codes.get(device_info["serial"]) or verification_code,
+                    main_stream, shared,
                 )
+                for main_stream in (False, True)
+            )
+            h264 = HikConnectCamera(
+                api, entry.entry_id, device_info, camera_info, verification_code,
+                False, shared, transcode_of=sub,
+            )
+            new_entities += [sub, main, h264]
     data["cameras"] = {camera.stream_path: camera for camera in new_entities}
     # drop cameras of channels skipped by the coordinator, registered by previous versions
     registry = er.async_get(hass)
@@ -182,18 +192,23 @@ class HikConnectCamera(Camera):
         verification_code: str | None,
         main_stream: bool = False,
         shared: _Snapshot | None = None,
+        transcode_of: "HikConnectCamera | None" = None,
     ):
         super().__init__()
         self._main_stream = main_stream
+        self._transcode_of = transcode_of
         self._api = api
         self._device_info = device_info
         self._camera_info = camera_info
         self._verification_code = verification_code
         self._shared = shared or _Snapshot()
         self.token = secrets.token_urlsafe()
-        suffix = "m" if main_stream else ""
+        suffix = "t" if transcode_of else ("m" if main_stream else "")
         self.stream_path = (
             f"{entry_id}/{device_info['serial']}/{camera_info['channel_number']}{suffix}"
+        )
+        self._go2rtc_name = (
+            f"hikconnect_{device_info['serial']}_{camera_info['channel_number']}_h264"
         )
         self._queues: set[asyncio.Queue] = set()
         self._producer: asyncio.Task | None = None
@@ -217,10 +232,12 @@ class HikConnectCamera(Camera):
             self._attr_camera_entity_capabilities = CameraEntityCapabilities(
                 two_way_audio=self.supports_talk
             )
-        self._attr_name = camera_info["name"] + (" Main Stream" if main_stream else "")
+        self._attr_name = camera_info["name"] + (
+            " Sub Stream H264" if transcode_of else (" Main Stream" if main_stream else "")
+        )
         self._attr_unique_id = "-".join(
             (DOMAIN, device_info["id"], camera_info["id"], "camera")
-        ) + ("-main" if main_stream else "")
+        ) + ("-h264" if transcode_of else ("-main" if main_stream else ""))
         # cameras with locks have their own HA device, see __init__.py
         if device_info["locks"].get(camera_info["channel_number"], 0):
             identifier = device_info["id"] + "-" + camera_info["id"]
@@ -232,7 +249,9 @@ class HikConnectCamera(Camera):
     def extra_state_attributes(self) -> dict:
         snap = self._shared
         return {
-            "stream": "main" if self._main_stream else "sub",
+            "stream": (
+                "sub-h264" if self._transcode_of else ("main" if self._main_stream else "sub")
+            ),
             # wall clock of the last successful capture
             "snapshot_time": (
                 time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(snap.ok_wall))
@@ -293,7 +312,25 @@ class HikConnectCamera(Camera):
     async def stream_source(self) -> str | None:
         # HA's go2rtc and stream run on the HA host
         port = (await _rtsp_server(self.hass)).port
-        return f"rtsp://127.0.0.1:{port}/{self.stream_path}?auth={self.token}"
+        if self._transcode_of is None:
+            return f"rtsp://127.0.0.1:{port}/{self.stream_path}?auth={self.token}"
+        # H.264 copy of the sub-stream: (re)register it in go2rtc, hand out its restream.
+        # A plain "ffmpeg:" source: go2rtc refuses "exec:" sources and custom "#input="
+        # templates added through its API; its start timeout is a fixed 30 s.
+        sub = self._transcode_of
+        src = f"ffmpeg:rtsp://127.0.0.1:{port}/{sub.stream_path}?auth={sub.token}#video=h264"
+        go2rtc = self.hass.data.get("go2rtc")
+        if go2rtc is None:
+            _LOGGER.warning("Built-in go2rtc is not running, no H.264 stream for %s", self.name)
+            return None
+        try:
+            from go2rtc_client import Go2RtcRestClient
+
+            await Go2RtcRestClient(go2rtc.session, go2rtc.url).streams.add(self._go2rtc_name, [src])
+        except Exception as exc:  # noqa: BLE001 - any client error just means no stream now
+            _LOGGER.warning("Built-in go2rtc refused the H.264 stream of %s: %r", self.name, exc)
+            return None
+        return f"{GO2RTC_RTSP}/{self._go2rtc_name}"
 
     async def frames(self):
         """Yield live frames, starting at a keyframe. All clients share one cloud stream."""
