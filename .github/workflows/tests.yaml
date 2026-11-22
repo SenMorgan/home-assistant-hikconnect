@@ -1,0 +1,20 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install dependencies
+        run: |
+          pip install pytest-homeassistant-custom-component av numpy pillow \
+            "$(python -c 'import json; print(json.load(open("custom_components/hikconnect/manifest.json"))["requirements"][0])')"
+      - name: Run tests
+        run: pytest -v tests

@@ -1,5 +1,7 @@
 import asyncio
 import io
+import sys
+import types
 from collections import namedtuple
 from fractions import Fraction
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -15,6 +17,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.hikconnect.camera import STALE_AFTER
 from custom_components.hikconnect.const import DOMAIN
 
 JPEG = b"\xff\xd8jpeg"
@@ -93,6 +96,34 @@ async def _setup(hass, api):
     return entry
 
 
+UID = "hikconnect-DS-KV-1-cam1-camera"
+
+
+def _entity_id(hass, suffix=""):
+    return er.async_get(hass).async_get_entity_id("camera", DOMAIN, UID + suffix)
+
+
+def _camera(hass, suffix=""):
+    """Camera object of channel 1: "" = sub-stream, "m" = main stream, "t" = H.264."""
+    cameras = hass.data[DOMAIN]["cameras"]
+    return next(c for path, c in cameras.items() if path.endswith("/D1/1" + suffix))
+
+
+def _real_jpeg(width=352, height=288):
+    from PIL import Image
+
+    out = io.BytesIO()
+    Image.new("RGB", (width, height), (200, 120, 40)).save(out, format="JPEG")
+    return out.getvalue()
+
+
+def _image_size(data):
+    from PIL import Image
+
+    with Image.open(io.BytesIO(data)) as img:
+        return img.size
+
+
 async def test_camera(hass: HomeAssistant):
     api = _api()
     entry = await _setup(hass, api)
@@ -106,15 +137,29 @@ async def test_camera(hass: HomeAssistant):
         await hass.async_block_till_done()
     assert registry.async_get(stale.entity_id) is None
 
-    cameras = hass.states.async_entity_ids("camera")
-    assert len(cameras) == 1
+    # sub-stream (original unique_id), main stream and H.264 entity per shown channel
+    assert len(hass.states.async_entity_ids("camera")) == 3
+    sub, main, h264 = (_entity_id(hass, s) for s in ("", "-main", "-h264"))
+    assert None not in (sub, main, h264)
+    assert hass.states.get(sub).attributes["stream"] == "sub"
+    assert hass.states.get(main).attributes["stream"] == "main"
+    assert hass.states.get(h264).attributes["stream"] == "sub-h264"
 
-    image = await async_get_image(hass, cameras[0])
+    image = await async_get_image(hass, sub)
     assert image.content == JPEG
     api.get_snapshot.assert_awaited_once_with("D1", 1, is_encrypted=True, verification_code="ABCDEF")
 
-    await async_get_image(hass, cameras[0])
+    await async_get_image(hass, sub)
     assert api.get_snapshot.await_count == 1, "second call within interval must be cached"
+    assert (await async_get_image(hass, main)).content == JPEG
+    assert (await async_get_image(hass, h264)).content == JPEG
+    assert api.get_snapshot.await_count == 1, "the entities of a channel share one capture"
+
+    camera = _camera(hass)
+    camera.async_write_ha_state()
+    state = hass.states.get(sub)
+    assert state.attributes["snapshot_time"] is not None
+    assert state.attributes["snapshot_stale"] is False
 
     result = await hass.config_entries.options.async_init(entry.entry_id)
     assert "verification_code" in [str(k) for k in result["data_schema"].schema]
@@ -124,19 +169,22 @@ async def test_stream_view(hass: HomeAssistant, hass_client_no_auth):
     api = _api()
     await _setup(hass, api)
     client = await hass_client_no_auth()
-    camera = next(iter(hass.data[DOMAIN]["cameras"].values()))
+    camera = _camera(hass)
     path = f"/api/hikconnect/stream/{camera.stream_path}"
 
     assert (await client.get(path, params={"auth": "wrong"})).status == 401
     assert (await client.get(path)).status == 401
     assert (await client.get(path + "9", params={"auth": camera.token})).status == 401
+    # the token of one entity does not open the stream of another
+    main = _camera(hass, "m")
+    assert (await client.get(path + "m", params={"auth": camera.token})).status == 401
 
     res = await client.get(path, params={"auth": camera.token})
     assert res.status == 200
     assert res.headers["Content-Type"] == "video/mp2t"
     data = await res.content.readexactly(188 * 10)
     assert data[::188] == b"\x47" * 10
-    api.live_stream.assert_called_once_with("D1", 1, main_stream=True, verification_code="ABCDEF")
+    api.live_stream.assert_called_once_with("D1", 1, main_stream=False, verification_code="ABCDEF")
 
     res.close()
     for _ in range(50):
@@ -145,42 +193,118 @@ async def test_stream_view(hass: HomeAssistant, hass_client_no_auth):
         await asyncio.sleep(0.05)
     assert camera._producer is None, "upstream must stop when the last client disconnects"
 
+    res = await client.get(path + "m", params={"auth": main.token})
+    assert res.status == 200
+    await res.content.readexactly(188)
+    api.live_stream.assert_called_with("D1", 1, main_stream=True, verification_code="ABCDEF")
+    res.close()
+    for _ in range(50):
+        if main._producer is None:
+            break
+        await asyncio.sleep(0.05)
+    assert main._producer is None
+
 
 async def _no_response(*args, **kwargs):
     await asyncio.sleep(3600)
 
 
-@pytest.mark.parametrize("expected_lingering_timers", [True])  # HLS idle timer of HA stream
 @pytest.mark.parametrize("snapshot_error", [SnapshotError("meta 2009"), _no_response])
-async def test_snapshot_falls_back_to_stream(
-    hass: HomeAssistant, hass_client_no_auth, snapshot_error, caplog
-):
-    """End to end: HA stream (PyAV) reads the view and decodes a JPEG."""
+async def test_snapshot_failure_keeps_last_image(hass: HomeAssistant, snapshot_error, caplog):
+    """A failed capture keeps the last image and never opens a live stream."""
     api = _api()
-    api.get_snapshot.side_effect = snapshot_error
-    assert await async_setup_component(hass, "stream", {})
     await _setup(hass, api)
-    client = await hass_client_no_auth()
-    await async_process_ha_core_config(
-        hass, {"internal_url": str(client.make_url("/")).rstrip("/")}
-    )
-    entity_id = hass.states.async_entity_ids("camera")[0]
-    camera = next(iter(hass.data[DOMAIN]["cameras"].values()))
+    entity_id = _entity_id(hass)
+    camera = _camera(hass)
+    assert (await async_get_image(hass, entity_id)).content == JPEG
 
-    # within the time HA gives a still image, also when the capture never answers (issue #6)
-    thumbnail = await async_get_image(hass, entity_id, width=80, height=60)
-    assert "using live stream: " in caplog.text and "using live stream: \n" not in caplog.text
-    assert _jpeg_width(thumbnail.content) == 80
-
-    # the thumbnail scaled for the frontend must not be served as the full image
-    image = await async_get_image(hass, entity_id)
-    assert image.content != JPEG
-    assert _jpeg_width(image.content) == 320
-    assert api.get_snapshot.await_count == 1, "one capture for all sizes"
-
-    await camera.stream.stop()
+    api.get_snapshot.side_effect = snapshot_error
+    camera._shared.image_time = 0  # next request captures again
+    with patch("custom_components.hikconnect.camera.SNAPSHOT_TIMEOUT", 0.1):
+        assert (await async_get_image(hass, entity_id)).content == JPEG
+    assert api.get_snapshot.await_count == 2
+    api.live_stream.assert_not_called()
+    assert "No snapshot" not in caplog.text, "one failure is not an outage yet"
 
 
-def _jpeg_width(data):
-    with av.open(io.BytesIO(data)) as container:
-        return container.streams.video[0].codec_context.width
+async def test_no_signal(hass: HomeAssistant, caplog):
+    """Stale or missing captures give a NO SIGNAL image, warned about once."""
+    real = _real_jpeg()
+    api = _api()
+    api.get_snapshot.return_value = real
+    await _setup(hass, api)
+    entity_id = _entity_id(hass)
+    camera = _camera(hass)
+    snap = camera._shared
+    assert (await async_get_image(hass, entity_id)).content == real
+
+    # captures keep failing: the failure that makes the image stale before the next
+    # attempt warns, the image itself is still the last one until STALE_AFTER
+    api.get_snapshot.side_effect = SnapshotError("code 2003")
+    snap.ok_time -= STALE_AFTER - 1
+    snap.image_time = 0
+    assert (await async_get_image(hass, entity_id)).content == real
+    assert caplog.text.count("No snapshot of") == 1
+
+    # after STALE_AFTER: the last image dimmed with NO SIGNAL
+    snap.ok_time -= 2
+    image = (await async_get_image(hass, entity_id)).content
+    assert image != real
+    assert _image_size(image) == (352, 288)
+    camera.async_write_ha_state()
+    assert hass.states.get(entity_id).attributes["snapshot_stale"] is True
+
+    snap.image_time = 0
+    again = (await async_get_image(hass, entity_id)).content
+    assert again == image, "drawn once per outage"
+    assert caplog.text.count("No snapshot of") == 1, "one warning per outage"
+    api.live_stream.assert_not_called()
+
+    # captures are back
+    api.get_snapshot.side_effect = None
+    snap.image_time = 0
+    assert (await async_get_image(hass, entity_id)).content == real
+    assert "are back" in caplog.text
+
+
+async def test_no_signal_without_any_image(hass: HomeAssistant):
+    """Before the first successful capture clients get a black NO SIGNAL frame, not an error."""
+    api = _api()
+    api.get_snapshot.side_effect = SnapshotError("code 2003")
+    await _setup(hass, api)
+    image = (await async_get_image(hass, _entity_id(hass))).content
+    assert _image_size(image) == (352, 288)
+    api.live_stream.assert_not_called()
+
+
+async def test_h264_stream_source(hass: HomeAssistant):
+    api = _api()
+    await _setup(hass, api)
+    await async_process_ha_core_config(hass, {"internal_url": "http://127.0.0.1:8123"})
+    h264, sub = _camera(hass, "t"), _camera(hass)
+
+    # no built-in go2rtc: no stream
+    assert await h264.stream_source() is None
+
+    added = []
+
+    class FakeClient:
+        def __init__(self, session, url):
+            self.streams = self
+
+        async def add(self, name, sources):
+            added.append((name, sources))
+
+    hass.data["go2rtc"] = types.SimpleNamespace(session=object(), url="http://go2rtc/")
+    fake = types.ModuleType("go2rtc_client")
+    fake.Go2RtcRestClient = FakeClient
+    with patch.dict(sys.modules, {"go2rtc_client": fake}):
+        source = await h264.stream_source()
+    assert source == "rtsp://127.0.0.1:18554/hikconnect_D1_1_h264"
+    assert added == [(
+        "hikconnect_D1_1_h264",
+        [f"ffmpeg:http://127.0.0.1:8123/api/hikconnect/stream/{sub.stream_path}"
+         f"?auth={sub.token}#video=h264"],
+    )]
+    # the sub-stream entity still hands out the stream view directly
+    assert (await sub.stream_source()).startswith("http://127.0.0.1:8123/api/hikconnect/stream/")
