@@ -12,7 +12,6 @@ from homeassistant.components.camera import Camera, CameraEntityFeature
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -181,19 +180,15 @@ class HikConnectCamera(Camera):
                         verification_code=self._verification_code,
                     )
             except (HikConnectError, aiohttp.ClientError, TimeoutError) as exc:
+                # Keep the last image instead of opening a live stream for one frame: a
+                # capture fails mostly when the device's uplink is busy or down, then
+                # every channel fell back to a cloud live stream at once, saturated the
+                # uplink completely and froze all cameras of the device.
                 _LOGGER.warning(
-                    "Failed to get snapshot of %s, using live stream: %s",
+                    "Failed to get snapshot of %s, keeping the last one: %s",
                     self.name,
                     str(exc) or f"no response in {SNAPSHOT_TIMEOUT} s",
                 )
-                try:
-                    if stream := await self.async_create_stream():
-                        # full size, HA scales the cached image for each request
-                        self._image = (
-                            await stream.async_get_image(wait_for_next_keyframe=True) or self._image
-                        )
-                except HomeAssistantError as err:
-                    _LOGGER.warning("Failed to get stream image of %s: %s", self.name, err)
             return self._image
 
     async def stream_source(self) -> str | None:
