@@ -27,8 +27,9 @@ from .tsmux import TsMuxer
 # hammer the cloud.
 SNAPSHOT_MIN_INTERVAL = 60  # seconds
 # HA waits 10 s for a still image. Some devices answer the capture slowly or never
-# (DS-KD8003, issue #6), leave the rest of the time to the live stream fallback.
-SNAPSHOT_TIMEOUT = 5  # seconds
+# (DS-KD8003, issue #6). An NVR behind a slow uplink needs 2.6-5.5 s per capture,
+# 5 s cut ~40 % of them, so use nearly all of HA's time for the capture itself.
+SNAPSHOT_TIMEOUT = 9  # seconds
 # Frames buffered per stream client, a client lagging further behind is disconnected.
 STREAM_QUEUE_SIZE = 100
 
