@@ -11,10 +11,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: "3.14"
       - name: Install dependencies
         run: |
-          pip install pytest-homeassistant-custom-component av numpy pillow \
+          # the test harness pins Home Assistant, numpy and the rest of its stack
+          pip install pytest-homeassistant-custom-component
+          pip install av pillow \
             "$(python -c 'import json; print(json.load(open("custom_components/hikconnect/manifest.json"))["requirements"][0])')"
       - name: Run tests
         run: pytest -v tests
