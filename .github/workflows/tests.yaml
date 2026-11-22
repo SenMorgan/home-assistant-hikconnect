@@ -19,4 +19,4 @@ jobs:
           pip install av pillow PyTurboJPEG \
             "$(python -c 'import json; print(json.load(open("custom_components/hikconnect/manifest.json"))["requirements"][0])')"
       - name: Run tests
-        run: pytest -v tests
+        run: python -m pytest -v tests  # -m: repo root on sys.path for custom_components
