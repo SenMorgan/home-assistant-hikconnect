@@ -18,6 +18,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.network import get_url
 
+from . import stream_fix
 from .const import DOMAIN
 from .tsmux import TsMuxer
 
@@ -102,6 +103,9 @@ async def async_setup_entry(
     data = hass.data[DOMAIN]
     api, coordinator = data["api"], data["coordinator"]
     verification_code = entry.options.get("verification_code") or None
+    # quick stream reopens relayed without a session key, see stream_fix.py
+    # (executor: reading the library version touches the disk)
+    await hass.async_add_executor_job(stream_fix.install)
 
     # Three entities per channel sharing one still image: the original one streams the
     # sub-stream (CIF, tens of kbit/s), which works over uplinks too slow for the main
