@@ -1,5 +1,12 @@
 # Hik-Connect for Home Assistant
 
+> **Fork.** This is a fork of [tomasbedrich/home-assistant-hikconnect](https://github.com/tomasbedrich/home-assistant-hikconnect)
+> for NVRs behind a slow or unstable uplink, rebased on each upstream release (versions `<upstream>+sen.<n>`).
+> Changes to `camera.py`: snapshot timeout 9 s; no live stream fallback when a capture fails; a dimmed NO SIGNAL
+> image when captures stop; the original entity streams the sub-stream, plus "Main Stream" and "Sub Stream H264"
+> (transcoded by HA's built-in go2rtc) entities per channel; a capture every 10 s. Please report issues of the
+> upstream code upstream.
+
 A Home Assistant integration to communicate with Hikvision smart doorbells and NVR via Hik-Connect cloud.
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Default-orange.svg)](https://github.com/custom-components/hacs)
