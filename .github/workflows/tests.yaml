@@ -16,7 +16,7 @@ jobs:
         run: |
           # the test harness pins Home Assistant, numpy and the rest of its stack
           pip install pytest-homeassistant-custom-component
-          pip install av pillow \
+          pip install av pillow PyTurboJPEG \
             "$(python -c 'import json; print(json.load(open("custom_components/hikconnect/manifest.json"))["requirements"][0])')"
       - name: Run tests
         run: pytest -v tests
