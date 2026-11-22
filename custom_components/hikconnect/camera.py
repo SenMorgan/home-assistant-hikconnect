@@ -51,6 +51,61 @@ CALL_STATE_POLL, CALL_STATE_TIMEOUT = 0.5, 5  # seconds
 TALK_CHUNK, TALK_CHUNK_TIME = 160, 0.02
 # device codecs of hikconnect.talk.CODECS the browser G.711 can be converted to
 TALK_CODECS = {1: "PCMU", 2: "PCMA"}
+# No successful capture for this long means the device is unreachable. The still image
+# is then the last one dimmed with "NO SIGNAL", so a frozen image never looks live.
+STALE_AFTER = max(90, 3 * SNAPSHOT_MIN_INTERVAL)  # seconds
+
+
+class _Snapshot:
+    """Still image state of one channel."""
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.image: bytes | None = None
+        self.image_time = 0.0  # monotonic time of the last capture attempt
+        self.ok_time = 0.0  # monotonic time of the last successful capture
+        self.ok_wall: float | None = None  # wall clock of the last successful capture
+        self.started = time.monotonic()
+        self.stale_image: bytes | None = None
+        self.stale_for: float | None = None  # ok_wall the stale image was drawn for
+
+
+def _no_signal_image(image: bytes | None, since: float | None) -> bytes | None:
+    """The last image darkened with a NO SIGNAL banner (blocking, run in the executor).
+
+    A black CIF frame when there is no image at all yet (e.g. right after a restart), so
+    clients get an image instead of an error. None if Pillow is not available.
+    """
+    try:
+        import io
+
+        from PIL import Image, ImageDraw, ImageEnhance, ImageFont
+    except ImportError:
+        return None
+    if image:
+        img = Image.open(io.BytesIO(image)).convert("RGB")
+        img = ImageEnhance.Brightness(img).enhance(0.35)
+    else:
+        img = Image.new("RGB", (352, 288))
+    draw = ImageDraw.Draw(img)
+    try:
+        big = ImageFont.load_default(size=max(16, img.width // 9))
+        small = ImageFont.load_default(size=max(11, img.width // 22))
+    except TypeError:  # Pillow < 10.1
+        big = small = ImageFont.load_default()
+    lines = [("NO SIGNAL", big)]
+    if since:
+        lines.append(("last frame " + time.strftime("%d.%m. %H:%M", time.localtime(since)), small))
+    y = img.height // 2 - sum(draw.textbbox((0, 0), t, font=f)[3] for t, f in lines) // 2
+    for text, font in lines:
+        box = draw.textbbox((0, 0), text, font=font)
+        fill = (255, 80, 80) if font is big else (230, 230, 230)
+        draw.text(((img.width - box[2]) // 2, y), text, font=font, fill=fill)
+        y += box[3] + 6
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=80)
+    return out.getvalue()
+
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -126,9 +181,7 @@ class HikConnectCamera(Camera):
         self._device_info = device_info
         self._camera_info = camera_info
         self._verification_code = verification_code
-        self._image: bytes | None = None
-        self._image_time = 0.0
-        self._lock = asyncio.Lock()
+        self._shared = _Snapshot()
         self.token = secrets.token_urlsafe()
         self.stream_path = f"{entry_id}/{device_info['serial']}/{camera_info['channel_number']}"
         self._queues: set[asyncio.Queue] = set()
@@ -164,32 +217,66 @@ class HikConnectCamera(Camera):
             identifier = device_info["id"]
         self._attr_device_info = {"identifiers": {(DOMAIN, identifier)}}
 
+    @property
+    def extra_state_attributes(self) -> dict:
+        snap = self._shared
+        return {
+            # wall clock of the last successful capture
+            "snapshot_time": (
+                time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(snap.ok_wall))
+                if snap.ok_wall
+                else None
+            ),
+            "snapshot_stale": self._is_stale(),
+        }
+
+    def _is_stale(self) -> bool:
+        snap = self._shared
+        return time.monotonic() - (snap.ok_time or snap.started) > STALE_AFTER
+
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
-        async with self._lock:
-            if time.monotonic() - self._image_time < SNAPSHOT_MIN_INTERVAL:
-                return self._image
-            self._image_time = time.monotonic()
-            try:
-                async with asyncio.timeout(SNAPSHOT_TIMEOUT):
-                    self._image = await self._api.get_snapshot(
-                        self._device_info["serial"],
-                        self._camera_info["channel_number"],
-                        is_encrypted=bool(self._device_info.get("is_encrypted")),
-                        verification_code=self._verification_code,
-                    )
-            except (HikConnectError, aiohttp.ClientError, TimeoutError) as exc:
-                # Keep the last image instead of opening a live stream for one frame: a
-                # capture fails mostly when the device's uplink is busy or down, then
-                # every channel fell back to a cloud live stream at once, saturated the
-                # uplink completely and froze all cameras of the device.
-                _LOGGER.warning(
-                    "Failed to get snapshot of %s, keeping the last one: %s",
-                    self.name,
-                    str(exc) or f"no response in {SNAPSHOT_TIMEOUT} s",
+        snap = self._shared
+        async with snap.lock:
+            if time.monotonic() - snap.image_time >= SNAPSHOT_MIN_INTERVAL:
+                snap.image_time = time.monotonic()
+                try:
+                    async with asyncio.timeout(SNAPSHOT_TIMEOUT):
+                        snap.image = await self._api.get_snapshot(
+                            self._device_info["serial"],
+                            self._camera_info["channel_number"],
+                            is_encrypted=bool(self._device_info.get("is_encrypted")),
+                            verification_code=self._verification_code,
+                        )
+                    if snap.ok_time and time.monotonic() - snap.ok_time > STALE_AFTER:
+                        _LOGGER.info("Snapshots of %s are back", self.name)
+                    snap.ok_time, snap.ok_wall = time.monotonic(), time.time()
+                except (HikConnectError, aiohttp.ClientError, TimeoutError) as exc:
+                    # Keep the last image instead of opening a live stream for one frame: a
+                    # capture fails mostly when the device's uplink is busy or down, then
+                    # every channel fell back to a cloud live stream at once, saturated the
+                    # uplink completely and froze all cameras of the device.
+                    # Warn once per outage: when this failure makes the image stale.
+                    since = time.monotonic() - (snap.ok_time or snap.started)
+                    if not self._is_stale() and since + SNAPSHOT_MIN_INTERVAL > STALE_AFTER:
+                        _LOGGER.warning(
+                            "No snapshot of %s for %d s, showing NO SIGNAL: %s",
+                            self.name,
+                            STALE_AFTER,
+                            str(exc) or f"no response in {SNAPSHOT_TIMEOUT} s",
+                        )
+                    else:
+                        _LOGGER.debug("Failed to get snapshot of %s: %s", self.name, exc)
+            if snap.image is not None and not self._is_stale():
+                return snap.image
+            # no image yet, or a stale one: NO SIGNAL, drawn once per outage
+            if snap.stale_for != snap.ok_wall or snap.stale_image is None:
+                snap.stale_image = await self.hass.async_add_executor_job(
+                    _no_signal_image, snap.image, snap.ok_wall
                 )
-            return self._image
+                snap.stale_for = snap.ok_wall
+            return snap.stale_image
 
     async def stream_source(self) -> str | None:
         # HA's go2rtc and stream run on the HA host
