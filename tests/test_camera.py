@@ -246,7 +246,7 @@ async def test_no_signal_without_any_image(hass: HomeAssistant):
     api.live_stream.assert_not_called()
 
 
-async def test_h264_stream_source(hass: HomeAssistant):
+async def test_h264_stream_source(hass: HomeAssistant, socket_enabled):
     api = _api()
     await _setup(hass, api)
     h264, sub = _camera(hass, "t"), _camera(hass)
