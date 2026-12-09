@@ -64,6 +64,12 @@ GO2RTC_RTSP = "rtsp://127.0.0.1:18554"
 # The sub-stream is CIF (352x288) of 16:9 cameras: the H.264 copy is scaled back to 16:9,
 # so players that keep the frame's aspect ratio show it undistorted.
 H264_SIZE = (1024, 576)
+# go2rtc answers an RTSP DESCRIBE of the transcoded stream only once ffmpeg produces H.264
+# (cloud session + first key frame), slower than the ~5 s HA's stream worker waits. So the
+# stream is started (preloaded) first and handed out when H.264 flows; the preload ends
+# after PRELOAD_HOLD, by then HA's stream worker keeps it running.
+WARMUP_TIMEOUT = 25  # seconds
+PRELOAD_HOLD = 30  # seconds
 
 
 class _Snapshot:
@@ -347,7 +353,42 @@ class HikConnectCamera(Camera):
         except Exception as exc:  # noqa: BLE001 - any client error just means no stream now
             _LOGGER.warning("Built-in go2rtc refused the H.264 stream of %s: %r", self.name, exc)
             return None
+        await self._warm_up(go2rtc, name)
         return f"{GO2RTC_RTSP}/{name}"
+
+    async def _warm_up(self, go2rtc, name: str) -> None:
+        """Preload the transcoded stream in go2rtc and wait until it delivers H.264."""
+        url, params = f"{go2rtc.url}api/preload", {"src": name, "video": ""}
+        try:
+            async with go2rtc.session.put(url, params=params) as resp:
+                resp.raise_for_status()
+        except Exception as exc:  # noqa: BLE001 - no preload: hand out the stream cold
+            _LOGGER.debug("No go2rtc preload of %s: %r", name, exc)
+            return
+
+        async def release() -> None:
+            await asyncio.sleep(PRELOAD_HOLD)
+            with contextlib.suppress(Exception):
+                async with go2rtc.session.delete(url, params={"src": name}):
+                    pass
+
+        self.hass.async_create_background_task(release(), f"hikconnect preload {name}")
+        deadline = time.monotonic() + WARMUP_TIMEOUT
+        while time.monotonic() < deadline:
+            await asyncio.sleep(1)
+            with contextlib.suppress(Exception):
+                async with go2rtc.session.get(
+                    f"{go2rtc.url}api/streams", params={"src": name}
+                ) as resp:
+                    info = await resp.json(content_type=None)
+                if any(
+                    (r.get("codec") or {}).get("codec_name") == "h264"
+                    for p in info.get("producers") or []
+                    for r in p.get("receivers") or []
+                ):
+                    _LOGGER.debug("H.264 of %s ready after warm-up", name)
+                    return
+        _LOGGER.warning("No H.264 from go2rtc for %s after %d s", self.name, WARMUP_TIMEOUT)
 
     async def frames(self):
         """Yield live frames, starting at a keyframe. All clients share one cloud stream."""
