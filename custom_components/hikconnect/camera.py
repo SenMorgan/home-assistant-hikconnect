@@ -8,6 +8,7 @@ import aiohttp
 from hikconnect.api import HikConnect
 from hikconnect.redact import mask_serial, redact_error
 from hikconnect.exceptions import HikConnectError
+from hikconnect.stream import Frame
 from homeassistant.components.camera import Camera, CameraEntityFeature
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
@@ -20,6 +21,7 @@ from .button import call_target, end_call
 from . import stream_fix
 from .const import DOMAIN
 from .rtsp import RtspServer, parameter_sets
+from .transcode import Transcoder
 
 try:
     from homeassistant.components.camera import CameraEntityCapabilities
@@ -58,18 +60,10 @@ TALK_CODECS = {1: "PCMU", 2: "PCMA"}
 # is then the last one dimmed with "NO SIGNAL", so a frozen image never looks live.
 STALE_AFTER = max(90, 3 * SNAPSHOT_MIN_INTERVAL)  # seconds
 # Devices sending H.265 only cannot be played by clients without HEVC support. A third
-# entity per channel streams the sub-stream transcoded to H.264 by HA's built-in go2rtc
-# (API on a unix socket, RTSP restream on localhost), registered on every stream request.
-GO2RTC_RTSP = "rtsp://127.0.0.1:18554"
-# The sub-stream is CIF (352x288) of 16:9 cameras: the H.264 copy is scaled back to 16:9,
-# so players that keep the frame's aspect ratio show it undistorted.
+# entity per channel streams the sub-stream transcoded to H.264 in the integration (PyAV)
+# through the same RTSP server. The sub-stream is CIF (352x288) of 16:9 cameras: the copy
+# is scaled back to 16:9, so players that keep the frame's aspect ratio show it undistorted.
 H264_SIZE = (1024, 576)
-# go2rtc answers an RTSP DESCRIBE of the transcoded stream only once ffmpeg produces H.264
-# (cloud session + first key frame), slower than the ~5 s HA's stream worker waits. So on
-# every stream request the stream is started (preloaded) first and the worker (re)started
-# when H.264 flows; the preload ends once the worker reads the stream, or after PRELOAD_HOLD.
-WARMUP_TIMEOUT = 25  # seconds
-PRELOAD_HOLD = 60  # seconds
 
 
 class _Snapshot:
@@ -222,9 +216,6 @@ class HikConnectCamera(Camera):
         self.stream_path = (
             f"{entry_id}/{device_info['serial']}/{camera_info['channel_number']}{suffix}"
         )
-        self._go2rtc_name = (
-            f"hikconnect_{device_info['serial']}_{camera_info['channel_number']}_h264"
-        )
         self._queues: set[asyncio.Queue] = set()
         self._producer: asyncio.Task | None = None
         self.parameter_sets: dict[int, bytes] = {}
@@ -327,103 +318,14 @@ class HikConnectCamera(Camera):
     async def stream_source(self) -> str | None:
         # HA's go2rtc and stream run on the HA host
         port = (await _rtsp_server(self.hass)).port
-        if self._transcode_of is None:
-            return f"rtsp://127.0.0.1:{port}/{self.stream_path}?auth={self.token}"
-        # H.264 copy of the sub-stream: (re)register it in go2rtc, hand out its restream.
-        # Two go2rtc streams: "<name>_src" reads the RTSP server (go2rtc's ffmpeg reading it
-        # directly failed with "Invalid data"), "<name>" transcodes it. The restream of "<name>"
-        # then carries H.264 only (go2rtc ignored a "?video=h264" filter on a mixed stream).
-        sub = self._transcode_of
-        name = self._go2rtc_name
-        width, height = H264_SIZE
-        streams = {
-            f"{name}_src": [f"rtsp://127.0.0.1:{port}/{sub.stream_path}?auth={sub.token}"],
-            name: [f"ffmpeg:{name}_src#video=h264#width={width}#height={height}"],
-        }
-        go2rtc = self.hass.data.get("go2rtc")
-        if go2rtc is None:
-            _LOGGER.warning("Built-in go2rtc is not running, no H.264 stream for %s", self.name)
-            return None
-        try:
-            from go2rtc_client import Go2RtcRestClient
-
-            client = Go2RtcRestClient(go2rtc.session, go2rtc.url)
-            for stream_name, sources in streams.items():
-                await client.streams.add(stream_name, sources)
-        except Exception as exc:  # noqa: BLE001 - any client error just means no stream now
-            _LOGGER.warning("Built-in go2rtc refused the H.264 stream of %s: %r", self.name, exc)
-            return None
-        return f"{GO2RTC_RTSP}/{name}"
-
-    async def async_create_stream(self):
-        """Warm the transcoded stream up on every request, not only when HA creates it.
-
-        HA keeps the Stream object and calls stream_source only once; later requests restart
-        its worker (or a failed worker retries after a back-off) against a cold go2rtc stream.
-        """
-        if self._transcode_of is None:
-            return await super().async_create_stream()
-        existed = self.stream is not None
-        if (source := await self.stream_source()) is None:  # (re)registers it in go2rtc
-            return None
-        await self._warm_up(self.hass.data["go2rtc"], self._go2rtc_name)
-        stream = await super().async_create_stream()
-        if existed and stream is not None and not stream.available:
-            # a failed worker waits out its back-off: restart it now, while warm
-            stream.update_source(source)
-        return stream
-
-    async def _warm_up(self, go2rtc, name: str) -> None:
-        """Preload the transcoded stream in go2rtc and wait until it delivers H.264."""
-        url, params = f"{go2rtc.url}api/preload", {"src": name, "video": ""}
-        try:
-            async with go2rtc.session.put(url, params=params) as resp:
-                if resp.status >= 400:
-                    # no preload: hand out the stream cold
-                    _LOGGER.warning(
-                        "go2rtc refused to preload %s: %s %s",
-                        name, resp.status, (await resp.text())[:300],
-                    )
-                    return
-        except Exception as exc:  # noqa: BLE001 - no preload: hand out the stream cold
-            _LOGGER.debug("No go2rtc preload of %s: %r", name, exc)
-            return
-
-        async def release() -> None:
-            # the preload is one consumer, HA's stream worker another
-            for _ in range(PRELOAD_HOLD // 2):
-                await asyncio.sleep(2)
-                with contextlib.suppress(Exception):
-                    async with go2rtc.session.get(
-                        f"{go2rtc.url}api/streams", params={"src": name}
-                    ) as resp:
-                        info = await resp.json(content_type=None)
-                    if len(info.get("consumers") or []) > 1:
-                        break
-            with contextlib.suppress(Exception):
-                async with go2rtc.session.delete(url, params={"src": name}):
-                    pass
-
-        self.hass.async_create_background_task(release(), f"hikconnect preload {name}")
-        deadline = time.monotonic() + WARMUP_TIMEOUT
-        while time.monotonic() < deadline:
-            await asyncio.sleep(1)
-            with contextlib.suppress(Exception):
-                async with go2rtc.session.get(
-                    f"{go2rtc.url}api/streams", params={"src": name}
-                ) as resp:
-                    info = await resp.json(content_type=None)
-                if any(
-                    (r.get("codec") or {}).get("codec_name") == "h264"
-                    for p in info.get("producers") or []
-                    for r in p.get("receivers") or []
-                ):
-                    _LOGGER.debug("H.264 of %s ready after warm-up", name)
-                    return
-        _LOGGER.warning("No H.264 from go2rtc for %s after %d s", self.name, WARMUP_TIMEOUT)
+        return f"rtsp://127.0.0.1:{port}/{self.stream_path}?auth={self.token}"
 
     async def frames(self):
         """Yield live frames, starting at a keyframe. All clients share one cloud stream."""
+        if self._transcode_of is not None:
+            async for frame in self._transcoded():
+                yield frame
+            return
         queue: asyncio.Queue = asyncio.Queue(STREAM_QUEUE_SIZE)
         self._queues.add(queue)
         if self._producer is None or self._producer.done():
@@ -442,6 +344,26 @@ class HikConnectCamera(Camera):
                 self.hass.async_create_background_task(
                     self._stop_producer(), f"hikconnect stop live stream {self.entity_id}"
                 )
+
+    async def _transcoded(self):
+        """H.264 frames of the sub-stream entity's frames, one transcoder per client."""
+        transcoder = Transcoder(H264_SIZE)
+        source = self._transcode_of.frames()
+        try:
+            async for frame in source:
+                try:
+                    out = await self.hass.async_add_executor_job(
+                        transcoder.feed, frame.codec, frame.data, frame.pts
+                    )
+                except Exception as exc:  # noqa: BLE001 - no encoder etc.: end this client
+                    _LOGGER.warning("Transcoding %s to H.264 failed: %r", self.name, exc)
+                    return
+                for data, keyframe, pts in out:
+                    if keyframe and (params := parameter_sets("h264", data)):
+                        self.parameter_sets = params
+                    yield Frame("h264", pts, data, keyframe)
+        finally:
+            await source.aclose()
 
     async def _stop_producer(self) -> None:
         await asyncio.sleep(STREAM_LINGER)

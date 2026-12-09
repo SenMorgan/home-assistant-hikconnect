@@ -1,7 +1,5 @@
 import asyncio
 import io
-import sys
-import types
 from collections import namedtuple
 from fractions import Fraction
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -250,35 +248,26 @@ async def test_h264_stream_source(hass: HomeAssistant, socket_enabled):
     api = _api()
     await _setup(hass, api)
     h264, sub = _camera(hass, "t"), _camera(hass)
-
-    # no built-in go2rtc: no stream
-    assert await h264.stream_source() is None
-
-    added = []
-
-    class FakeClient:
-        def __init__(self, session, url):
-            self.streams = self
-
-        async def add(self, name, sources):
-            added.append((name, sources))
-
     port = (await _rtsp_server(hass)).port
-    hass.data["go2rtc"] = types.SimpleNamespace(session=object(), url="http://go2rtc/")
-    fake = types.ModuleType("go2rtc_client")
-    fake.Go2RtcRestClient = FakeClient
-    with patch.dict(sys.modules, {"go2rtc_client": fake}):
-        source = await h264.stream_source()
-    assert source == "rtsp://127.0.0.1:18554/hikconnect_D1_1_h264"
-    assert added == [
-        (
-            "hikconnect_D1_1_h264_src",
-            [f"rtsp://127.0.0.1:{port}/{sub.stream_path}?auth={sub.token}"],
-        ),
-        ("hikconnect_D1_1_h264", ["ffmpeg:hikconnect_D1_1_h264_src#video=h264#width=1024#height=576"]),
-    ]
-    # the sub-stream entity hands out the RTSP server directly
+
+    # every entity is served by the integration's RTSP server
+    assert await h264.stream_source() == f"rtsp://127.0.0.1:{port}/{h264.stream_path}?auth={h264.token}"
     assert await sub.stream_source() == f"rtsp://127.0.0.1:{port}/{sub.stream_path}?auth={sub.token}"
+
+    # the H.264 entity transcodes the sub-stream's frames to 16:9
+    frames = []
+    agen = h264.frames()
+    async for frame in agen:
+        frames.append(frame)
+        if len(frames) == 5:
+            break
+    await agen.aclose()
+    assert all(f.codec == "h264" for f in frames)
+    assert frames[0].keyframe
+    assert set(h264.parameter_sets) == {7, 8}
+    decoder = av.CodecContext.create("h264", "r")
+    image = decoder.decode(av.Packet(frames[0].data))[0]
+    assert (image.width, image.height) == (1024, 576)
 
 
 async def test_verification_code_per_device(hass: HomeAssistant):

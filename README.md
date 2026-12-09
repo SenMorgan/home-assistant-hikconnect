@@ -4,7 +4,7 @@
 > for NVRs behind a slow or unstable uplink, rebased on each upstream release (versions `<upstream>+sen.<n>`).
 > Changes to `camera.py`: snapshot timeout 9 s; no live stream fallback when a capture fails; a dimmed NO SIGNAL
 > image when captures stop; the original entity streams the sub-stream, plus "Main Stream" and "Sub Stream H264"
-> (transcoded by HA's built-in go2rtc, scaled to 16:9 1024x576) entities per channel; a capture every 10 s; a workaround for quick stream reopens relayed without a
+> (transcoded in the integration with PyAV, scaled to 16:9 1024x576) entities per channel; a capture every 10 s; a workaround for quick stream reopens relayed without a
 > session key (`stream_fix.py`). Please report issues of the
 > upstream code upstream.
 
