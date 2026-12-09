@@ -324,16 +324,16 @@ class HikConnectCamera(Camera):
         if self._transcode_of is None:
             return f"rtsp://127.0.0.1:{port}/{self.stream_path}?auth={self.token}"
         # H.264 copy of the sub-stream: (re)register it in go2rtc, hand out its restream.
-        # go2rtc reads the RTSP server itself (its ffmpeg reading it directly failed with
-        # "Invalid data"), the second source transcodes that stream, the same pattern HA uses
-        # for its own cameras. The restream asks for H.264 only, so the ffmpeg source is used.
+        # Two go2rtc streams: "<name>_src" reads the RTSP server (go2rtc's ffmpeg reading it
+        # directly failed with "Invalid data"), "<name>" transcodes it. The restream of "<name>"
+        # then carries H.264 only (go2rtc ignored a "?video=h264" filter on a mixed stream).
         sub = self._transcode_of
         name = self._go2rtc_name
         width, height = H264_SIZE
-        sources = [
-            f"rtsp://127.0.0.1:{port}/{sub.stream_path}?auth={sub.token}",
-            f"ffmpeg:{name}#video=h264#width={width}#height={height}",
-        ]
+        streams = {
+            f"{name}_src": [f"rtsp://127.0.0.1:{port}/{sub.stream_path}?auth={sub.token}"],
+            name: [f"ffmpeg:{name}_src#video=h264#width={width}#height={height}"],
+        }
         go2rtc = self.hass.data.get("go2rtc")
         if go2rtc is None:
             _LOGGER.warning("Built-in go2rtc is not running, no H.264 stream for %s", self.name)
@@ -341,7 +341,9 @@ class HikConnectCamera(Camera):
         try:
             from go2rtc_client import Go2RtcRestClient
 
-            await Go2RtcRestClient(go2rtc.session, go2rtc.url).streams.add(name, sources)
+            client = Go2RtcRestClient(go2rtc.session, go2rtc.url)
+            for stream_name, sources in streams.items():
+                await client.streams.add(stream_name, sources)
         except Exception as exc:  # noqa: BLE001 - any client error just means no stream now
             _LOGGER.warning("Built-in go2rtc refused the H.264 stream of %s: %r", self.name, exc)
             return None
@@ -349,7 +351,7 @@ class HikConnectCamera(Camera):
         self.hass.async_create_background_task(
             self._debug_go2rtc(go2rtc, name), f"hikconnect go2rtc debug {name}"
         )
-        return f"{GO2RTC_RTSP}/{name}?video=h264"
+        return f"{GO2RTC_RTSP}/{name}"
 
     async def _debug_go2rtc(self, go2rtc, name: str) -> None:
         import asyncio
@@ -359,7 +361,7 @@ class HikConnectCamera(Camera):
             await asyncio.sleep(delay)
             try:
                 async with go2rtc.session.get(
-                    f"{go2rtc.url}api/streams", params={"src": name}
+                    f"{go2rtc.url}api/streams", params={"src": name, "video": "all"}
                 ) as resp:
                     text = await resp.text()
             except Exception as exc:  # noqa: BLE001
