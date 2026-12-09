@@ -15,6 +15,8 @@ ENCODERS = ("libx264", "libopenh264")
 # a key frame (with SPS/PPS in-band) every KEYINT frames: about 2-3 s at the sub-stream rate
 KEYINT = 30
 TIME_BASE = Fraction(1, 90000)  # the 90 kHz clock of hikconnect frames
+# hikconnect codec names -> FFmpeg decoder names
+DECODERS = {"h264": "h264", "h265": "hevc"}
 
 
 class Transcoder:
@@ -54,7 +56,7 @@ class Transcoder:
         import av
 
         if self._decoder is None or codec != self._codec:
-            self._decoder = av.CodecContext.create(codec, "r")
+            self._decoder = av.CodecContext.create(DECODERS.get(codec, codec), "r")
             self._codec = codec
         if self._encoder is None:
             self._encoder = self._open_encoder()
