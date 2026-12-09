@@ -61,6 +61,9 @@ STALE_AFTER = max(90, 3 * SNAPSHOT_MIN_INTERVAL)  # seconds
 # entity per channel streams the sub-stream transcoded to H.264 by HA's built-in go2rtc
 # (API on a unix socket, RTSP restream on localhost), registered on every stream request.
 GO2RTC_RTSP = "rtsp://127.0.0.1:18554"
+# The sub-stream is CIF (352x288) of 16:9 cameras: the H.264 copy is scaled back to 16:9,
+# so players that keep the frame's aspect ratio show it undistorted.
+H264_SIZE = (1024, 576)
 
 
 class _Snapshot:
@@ -321,10 +324,16 @@ class HikConnectCamera(Camera):
         if self._transcode_of is None:
             return f"rtsp://127.0.0.1:{port}/{self.stream_path}?auth={self.token}"
         # H.264 copy of the sub-stream: (re)register it in go2rtc, hand out its restream.
-        # A plain "ffmpeg:" source: go2rtc refuses "exec:" sources and custom "#input="
-        # templates added through its API; its start timeout is a fixed 30 s.
+        # go2rtc reads the RTSP server itself (its ffmpeg reading it directly failed with
+        # "Invalid data"), the second source transcodes that stream, the same pattern HA uses
+        # for its own cameras. The restream asks for H.264 only, so the ffmpeg source is used.
         sub = self._transcode_of
-        src = f"ffmpeg:rtsp://127.0.0.1:{port}/{sub.stream_path}?auth={sub.token}#video=h264"
+        name = self._go2rtc_name
+        width, height = H264_SIZE
+        sources = [
+            f"rtsp://127.0.0.1:{port}/{sub.stream_path}?auth={sub.token}",
+            f"ffmpeg:{name}#video=h264#width={width}#height={height}",
+        ]
         go2rtc = self.hass.data.get("go2rtc")
         if go2rtc is None:
             _LOGGER.warning("Built-in go2rtc is not running, no H.264 stream for %s", self.name)
@@ -332,11 +341,11 @@ class HikConnectCamera(Camera):
         try:
             from go2rtc_client import Go2RtcRestClient
 
-            await Go2RtcRestClient(go2rtc.session, go2rtc.url).streams.add(self._go2rtc_name, [src])
+            await Go2RtcRestClient(go2rtc.session, go2rtc.url).streams.add(name, sources)
         except Exception as exc:  # noqa: BLE001 - any client error just means no stream now
             _LOGGER.warning("Built-in go2rtc refused the H.264 stream of %s: %r", self.name, exc)
             return None
-        return f"{GO2RTC_RTSP}/{self._go2rtc_name}"
+        return f"{GO2RTC_RTSP}/{name}?video=h264"
 
     async def frames(self):
         """Yield live frames, starting at a keyframe. All clients share one cloud stream."""

@@ -269,10 +269,13 @@ async def test_h264_stream_source(hass: HomeAssistant, socket_enabled):
     fake.Go2RtcRestClient = FakeClient
     with patch.dict(sys.modules, {"go2rtc_client": fake}):
         source = await h264.stream_source()
-    assert source == "rtsp://127.0.0.1:18554/hikconnect_D1_1_h264"
+    assert source == "rtsp://127.0.0.1:18554/hikconnect_D1_1_h264?video=h264"
     assert added == [(
         "hikconnect_D1_1_h264",
-        [f"ffmpeg:rtsp://127.0.0.1:{port}/{sub.stream_path}?auth={sub.token}#video=h264"],
+        [
+            f"rtsp://127.0.0.1:{port}/{sub.stream_path}?auth={sub.token}",
+            "ffmpeg:hikconnect_D1_1_h264#video=h264#width=1024#height=576",
+        ],
     )]
     # the sub-stream entity hands out the RTSP server directly
     assert await sub.stream_source() == f"rtsp://127.0.0.1:{port}/{sub.stream_path}?auth={sub.token}"
