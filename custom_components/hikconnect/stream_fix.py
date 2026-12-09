@@ -27,7 +27,7 @@ from importlib.metadata import PackageNotFoundError, version
 _LOGGER = logging.getLogger(__name__)
 
 # library versions with the same _session/_decrypt_media internals
-SUPPORTED_VERSIONS = {"3.2.6", "3.2.7", "3.2.8", "3.5.1"}
+SUPPORTED_VERSIONS = {"3.2.6", "3.2.7", "3.2.8", "3.5.1", "3.5.2"}
 # seconds after the last close of a channel during which a reopen goes plain
 REOPEN_GAP = 12
 # start of an ECDH data package (type 2) of the envelope

@@ -65,11 +65,11 @@ GO2RTC_RTSP = "rtsp://127.0.0.1:18554"
 # so players that keep the frame's aspect ratio show it undistorted.
 H264_SIZE = (1024, 576)
 # go2rtc answers an RTSP DESCRIBE of the transcoded stream only once ffmpeg produces H.264
-# (cloud session + first key frame), slower than the ~5 s HA's stream worker waits. So the
-# stream is started (preloaded) first and handed out when H.264 flows; the preload ends
-# after PRELOAD_HOLD, by then HA's stream worker keeps it running.
+# (cloud session + first key frame), slower than the ~5 s HA's stream worker waits. So on
+# every stream request the stream is started (preloaded) first and the worker (re)started
+# when H.264 flows; the preload ends once the worker reads the stream, or after PRELOAD_HOLD.
 WARMUP_TIMEOUT = 25  # seconds
-PRELOAD_HOLD = 30  # seconds
+PRELOAD_HOLD = 60  # seconds
 
 
 class _Snapshot:
@@ -353,8 +353,25 @@ class HikConnectCamera(Camera):
         except Exception as exc:  # noqa: BLE001 - any client error just means no stream now
             _LOGGER.warning("Built-in go2rtc refused the H.264 stream of %s: %r", self.name, exc)
             return None
-        await self._warm_up(go2rtc, name)
         return f"{GO2RTC_RTSP}/{name}"
+
+    async def async_create_stream(self):
+        """Warm the transcoded stream up on every request, not only when HA creates it.
+
+        HA keeps the Stream object and calls stream_source only once; later requests restart
+        its worker (or a failed worker retries after a back-off) against a cold go2rtc stream.
+        """
+        if self._transcode_of is None:
+            return await super().async_create_stream()
+        existed = self.stream is not None
+        if (source := await self.stream_source()) is None:  # (re)registers it in go2rtc
+            return None
+        await self._warm_up(self.hass.data["go2rtc"], self._go2rtc_name)
+        stream = await super().async_create_stream()
+        if existed and stream is not None and not stream.available:
+            # a failed worker waits out its back-off: restart it now, while warm
+            stream.update_source(source)
+        return stream
 
     async def _warm_up(self, go2rtc, name: str) -> None:
         """Preload the transcoded stream in go2rtc and wait until it delivers H.264."""
@@ -373,7 +390,16 @@ class HikConnectCamera(Camera):
             return
 
         async def release() -> None:
-            await asyncio.sleep(PRELOAD_HOLD)
+            # the preload is one consumer, HA's stream worker another
+            for _ in range(PRELOAD_HOLD // 2):
+                await asyncio.sleep(2)
+                with contextlib.suppress(Exception):
+                    async with go2rtc.session.get(
+                        f"{go2rtc.url}api/streams", params={"src": name}
+                    ) as resp:
+                        info = await resp.json(content_type=None)
+                    if len(info.get("consumers") or []) > 1:
+                        break
             with contextlib.suppress(Exception):
                 async with go2rtc.session.delete(url, params={"src": name}):
                     pass
