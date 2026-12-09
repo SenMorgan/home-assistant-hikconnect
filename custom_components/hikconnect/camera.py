@@ -361,7 +361,13 @@ class HikConnectCamera(Camera):
         url, params = f"{go2rtc.url}api/preload", {"src": name, "video": ""}
         try:
             async with go2rtc.session.put(url, params=params) as resp:
-                resp.raise_for_status()
+                if resp.status >= 400:
+                    # no preload: hand out the stream cold
+                    _LOGGER.warning(
+                        "go2rtc refused to preload %s: %s %s",
+                        name, resp.status, (await resp.text())[:300],
+                    )
+                    return
         except Exception as exc:  # noqa: BLE001 - no preload: hand out the stream cold
             _LOGGER.debug("No go2rtc preload of %s: %r", name, exc)
             return
