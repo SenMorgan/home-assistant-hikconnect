@@ -12,8 +12,9 @@ _LOGGER = logging.getLogger(__name__)
 
 # preferred encoders: libx264 in PyAV wheels, openh264 as a fallback
 ENCODERS = ("libx264", "libopenh264")
-# a key frame (with SPS/PPS in-band) every KEYINT frames: about 2-3 s at the sub-stream rate
-KEYINT = 30
+# a key frame (with SPS/PPS in-band) every KEYINT frames, about 1 s at the sub-stream rate:
+# HLS segments start at key frames, so players start sooner
+KEYINT = 12
 TIME_BASE = Fraction(1, 90000)  # the 90 kHz clock of hikconnect frames
 # hikconnect codec names -> FFmpeg decoder names
 DECODERS = {"h264": "h264", "h265": "hevc"}

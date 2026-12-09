@@ -80,6 +80,17 @@ class _Snapshot:
         self.stale_for: float | None = None  # ok_wall the stale image was drawn for
 
 
+def _resize(image: bytes, size: tuple[int, int]) -> bytes:
+    """JPEG `image` stretched to `size` (CIF of 16:9 cameras back to 16:9)."""
+    import io
+
+    from PIL import Image
+
+    out = io.BytesIO()
+    Image.open(io.BytesIO(image)).convert("RGB").resize(size).save(out, "JPEG", quality=85)
+    return out.getvalue()
+
+
 def _no_signal_image(image: bytes | None, since: float | None) -> bytes | None:
     """The last image darkened with a NO SIGNAL banner (blocking, run in the executor).
 
@@ -219,6 +230,8 @@ class HikConnectCamera(Camera):
         self._queues: set[asyncio.Queue] = set()
         self._producer: asyncio.Task | None = None
         self.parameter_sets: dict[int, bytes] = {}
+        self._wide_source: bytes | None = None  # still image of the H.264 entity, 16:9
+        self._wide: bytes | None = None
         self._talk_queue: asyncio.Queue | None = None
         self._talk_retry_at = 0.0
         self._talk_lagged = 0
@@ -274,6 +287,17 @@ class HikConnectCamera(Camera):
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
+        image = await self._shared_image()
+        if self._transcode_of is None or not image:
+            return image
+        # the H.264 entity's still image has the video's 16:9 size too: players size their
+        # video view by the still image (HomeHabit showed the 16:9 video in an 11:9 box)
+        if image is not self._wide_source:
+            self._wide = await self.hass.async_add_executor_job(_resize, image, H264_SIZE)
+            self._wide_source = image
+        return self._wide
+
+    async def _shared_image(self) -> bytes | None:
         snap = self._shared
         async with snap.lock:
             if time.monotonic() - snap.image_time >= SNAPSHOT_MIN_INTERVAL:

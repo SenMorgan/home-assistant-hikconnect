@@ -15,7 +15,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.hikconnect.camera import STALE_AFTER, _rtsp_server
+from custom_components.hikconnect.camera import STALE_AFTER, _resize, _rtsp_server
 from custom_components.hikconnect.const import DOMAIN
 
 JPEG = b"\xff\xd8jpeg"
@@ -159,7 +159,10 @@ async def test_camera(hass: HomeAssistant):
     await async_get_image(hass, sub)
     assert api.get_snapshot.await_count == 1, "second call within interval must be cached"
     assert (await async_get_image(hass, main)).content == JPEG
-    assert (await async_get_image(hass, h264)).content == JPEG
+    with patch("custom_components.hikconnect.camera._resize", return_value=b"wide") as resize:
+        assert (await async_get_image(hass, h264)).content == b"wide"
+        assert (await async_get_image(hass, h264)).content == b"wide"
+    resize.assert_called_once_with(JPEG, (1024, 576))  # 16:9 like its video, resized once
     assert api.get_snapshot.await_count == 1, "the entities of a channel share one capture"
 
     camera = _camera(hass)
@@ -288,3 +291,11 @@ async def test_verification_code_per_device(hass: HomeAssistant):
         result = await hass.config_entries.options.async_configure(result["flow_id"], {"D1": ""})
         await hass.async_block_till_done()
     assert result["data"]["verification_codes"] == {}
+
+
+def test_resize():
+    from PIL import Image
+
+    src = io.BytesIO()
+    Image.new("RGB", (352, 288)).save(src, "JPEG")
+    assert Image.open(io.BytesIO(_resize(src.getvalue(), (1024, 576)))).size == (1024, 576)
