@@ -345,7 +345,27 @@ class HikConnectCamera(Camera):
         except Exception as exc:  # noqa: BLE001 - any client error just means no stream now
             _LOGGER.warning("Built-in go2rtc refused the H.264 stream of %s: %r", self.name, exc)
             return None
+        # TEMPORARY debug: what go2rtc made of the stream
+        self.hass.async_create_background_task(
+            self._debug_go2rtc(go2rtc, name), f"hikconnect go2rtc debug {name}"
+        )
         return f"{GO2RTC_RTSP}/{name}?video=h264"
+
+    async def _debug_go2rtc(self, go2rtc, name: str) -> None:
+        import asyncio
+        import re
+
+        for delay in (3, 6, 12):
+            await asyncio.sleep(delay)
+            try:
+                async with go2rtc.session.get(
+                    f"{go2rtc.url}api/streams", params={"src": name}
+                ) as resp:
+                    text = await resp.text()
+            except Exception as exc:  # noqa: BLE001
+                text = repr(exc)
+            text = re.sub(r"auth=[^&\"\s]*", "auth=***", text)
+            _LOGGER.warning("go2rtc debug %s: %s", name, text[:3000])
 
     async def frames(self):
         """Yield live frames, starting at a keyframe. All clients share one cloud stream."""
