@@ -299,3 +299,10 @@ def test_resize():
     src = io.BytesIO()
     Image.new("RGB", (352, 288)).save(src, "JPEG")
     assert Image.open(io.BytesIO(_resize(src.getvalue(), (1024, 576)))).size == (1024, 576)
+
+
+async def test_coordinator_keeps_polling(hass: HomeAssistant):
+    """The device coordinator renews the cloud session, so it polls without enabled entities."""
+    api = _api()
+    await _setup(hass, api)
+    assert hass.data[DOMAIN]["coordinator"]._listeners

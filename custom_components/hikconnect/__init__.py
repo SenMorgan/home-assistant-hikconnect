@@ -141,6 +141,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         update_interval=timedelta(minutes=scan_interval_minutes),
     )
     await coordinator.async_config_entry_first_refresh()
+    # A coordinator polls only while something listens, and its update also renews the cloud
+    # session (a JWT valid for 24 h). Its only listeners are entities disabled by default
+    # (online, update available), so without them the session expired a day after start and
+    # every snapshot and live stream failed with 401 until a restart. Keep it polling.
+    entry.async_on_unload(coordinator.async_add_listener(lambda: None))
 
     dr = device_registry.async_get(hass)
     expected_identifiers: set[tuple[str, str]] = set()
