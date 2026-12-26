@@ -4,7 +4,7 @@ Developer documentation of the mechanisms which are not obvious from one file. I
 integration and the parts of the [`hikconnect` library] it relies on. Each section gives the rule,
 the reason and where the code is.
 
-It describes the state of 3.5.1. Keep it current: a change of anything described here updates this file in the same commit, see
+It describes the state of 3.5.4. Keep it current: a change of anything described here updates this file in the same commit, see
 [AGENTS.md](../AGENTS.md).
 
 - "The app" is the official Hik-Connect Android app 7.0.220.1028, decompiled with jadx. Classes are
@@ -18,6 +18,8 @@ It describes the state of 3.5.1. Keep it current: a change of anything described
 - [Call status: polling and push](#call-status-polling-and-push)
 - [Call control](#call-control)
 - [Talk to a ringing door station](#talk-to-a-ringing-door-station)
+- [Live stream: DESCRIBE before the first frame](#live-stream-describe-before-the-first-frame)
+- [Encrypted video](#encrypted-video)
 - [Push messages](#push-messages)
 - [Ring and alarm events](#ring-and-alarm-events)
 - [ISAPI through the cloud](#isapi-through-the-cloud)
@@ -165,6 +167,64 @@ fails the talk, the next try is allowed after `TALK_RETRY_DELAY`.
 Only devices with `support_talk` 1 (full duplex) get the talk button. Value 3 (push to talk) needs
 other commands and is not implemented.
 
+## Live stream: DESCRIBE before the first frame
+
+Code: `rtsp.py` `_Session._describe()`, `camera.py` `_produce()`. Tests: `tests/test_rtsp.py`,
+`test_ha_stream_slow_first_frame` in `tests/test_live_e2e.py`.
+
+The SDP of the RTSP server needs the codec. go2rtc reads the DESCRIBE response within 5 s, HA
+stream (ffmpeg) has a 5 s socket timeout. Most devices give the first keyframe in ~0.5 s, some
+take ~5 s (issue #91). The app does not ask for a keyframe over the cloud either, it asks only over
+a LAN login (`Player.setMakeKeyFrame()`, `NET_DVR_MakeKeyFrame`).
+
+- **Only the first stream a camera ever has waits for a frame**, at most 4.5 s
+  (`DESCRIBE_TIMEOUT`), then it answers 503. The cloud stream keeps running for `STREAM_LINGER`,
+  its first frame stores the codec in `codecs` of the config entry, by camera unique ID. go2rtc
+  retries at once, HA stream after 10 s.
+- **Later streams are described with the stored codec at once.** RTCP sender reports
+  (`_keepalive()`) hold the connection until the video comes, 6 s in the e2e test.
+- **The codec is not guessed** (maintainer's decision after a test): go2rtc keeps the codec of a
+  consumer when the source reconnects, a wrong guess leaves the view black.
+- **A frame of another codec disconnects the client**, the stored codec is stale after the device
+  settings changed. The retry gets the new codec.
+
+## Encrypted video
+
+Code: `hikconnect/stream.py`, `_decrypt()`, `_Demuxer`; `hikconnect/api.py`,
+`_check_verification_code()`. Tests: `tests/test_stream.py`, `tests/test_api.py` of the library.
+
+With "Image and Video Encryption" on, the device encrypts the beginning of NAL units with a key
+made of its verification code. Where the encryption is signalled depends on the container of the
+stream.
+
+### MPEG-PS
+
+- **`PES_scrambling_control` says whether an access unit is encrypted**, the Hik descriptor (tag
+  `0x80` of the program stream map) only refines the type. Without a descriptor the scrambling value
+  is the type. This is from the disassembly of the app player (`mpeg2_parse_es_packet`,
+  `mpeg2_parse_hik_encrypt_descriptor`).
+- A tester confirmed with an encrypted H.265 stream that the picture is clean (#85).
+
+### H.264 over RTP
+
+- The encryption type comes with the RTP header extension (tag `0x4000`). MPEG-PS carried in RTP
+  packets is handled as MPEG-PS.
+- **An encrypted NAL unit comes behind a clear copy of its NAL header**, its own header is
+  encrypted with it. `_RtpDepay._depay()` drops the clear one in single NAL unit and FU-A start
+  packets, otherwise the decryption is shifted by one byte. The app player does the same
+  (`hik_rtp_process_payload_h264`, disassembly).
+- H.265 has no such header. Neither have NAL units too short to be encrypted: a single NAL unit
+  packet of at most 16 bytes is kept whole.
+- A tester confirmed encryption type `0x2` with the header dropped: the picture is clean (#85).
+
+### Verification code check
+
+`live_stream()` compares `md5(md5(code))` with `encryptPwd` of the device, which `get_devices()`
+reads from `statusInfos`. The app plays an encrypted device only if they match (`ias.java`). A
+mismatch is warned once per device and the stream is opened anyway, the result is in the debug log.
+Testers' logs showed a match for a right code (#85). Assumption: nobody reported the warning for a
+wrong code.
+
 ## Push messages
 
 Code: `push.py` (integration), `hikconnect/push.py` (client and `parse_message()`),
@@ -201,12 +261,18 @@ The app acknowledges each message on `/9000/2`. The client does not: pyEzvizApi 
 EZVIZ broker disconnects after such an answer. A message repeated with the same `Seq` would show a
 missing answer, it is logged at INFO.
 
-### Client ID in the storage
+### Client ID in the config entry
 
-The device ID and the master key are kept in the Home Assistant storage under
-`hikconnect.push.<entry_id>` (`async_start_push()`), like the app keeps them in
-`mobileConfig.conf`. Without them every start creates a new push client in the cloud. The state is
-saved at once after each change, so a reload does not create another client.
+The device ID and the master key are kept in `push` of the config entry data
+(`async_start_push()`), like the app keeps them in `mobileConfig.conf`. Without them every start
+creates a new push client in the cloud. The state is saved at once after each change, so a reload
+does not create another client. Up to 3.5.2 they were in the storage file
+`hikconnect.push.<entry_id>`, it is moved into the entry and removed.
+
+**Data of the integration goes into the config entry, not into storage files** (maintainer's
+decision): a file stays on the disk after the entry is removed. Nothing listens for updates of the
+entry and no flow replaces its data, so an update neither reloads the integration nor loses the
+data.
 
 A master key is reused for 3 days and only with the same session ID, otherwise the client
 authenticates again with its device ID (`Push._handshake()`).
@@ -324,6 +390,14 @@ Without ISAPI the status comes from `GET /v3/devconfig/v1/call/<serial>/status`.
 wants the session in the query parameters and rejects the usual headers, so the library has a
 separate HTTP session for it (`_call_status_client`). Empty `data` means idle.
 
+**This client also sends the requests which must go without the `sessionId` header**: the download
+of the snapshot `picUrl` (a storage server must not get the session) and the session refresh
+(`refresh_login()`). Both take the headers of the main client minus `sessionId`
+(`_headers_without_session()`). Never remove the header from the main client for a request: every
+request sent meanwhile gets 401, e.g. answer and hang up while a dashboard loads snapshots (issue
+#93). A tester confirmed: no 401 with overlapping snapshot downloads, nor in 3 days with calls and
+session refreshes.
+
 ## Unlocking
 
 Code: `lock.py`; `hikconnect/api.py`, `unlock()`.
@@ -346,6 +420,10 @@ Code: `__init__.py`, `async_update()`; `coordinator.py`.
   `indoor_station_scan_interval_seconds` (30 by default). No push message is known for them.
   `IndoorStationCoordinator.execute()` runs a command and then always reads what the device really
   did. Assumption: nobody confirmed these features on a real device yet.
+- **A device is online if `deviceInfos[].status` is 1** (`_parse_is_online()`).
+  `statusInfos.globalStatus` is the arming state, not connectivity: disarmed devices looked offline
+  (issue #85). An offline device has no IP addresses and WiFi signal, the cloud keeps stale ones. A
+  tester confirmed the online sensor.
 - Intercoms list about 50 channels. Only the channels with locks are real (issues #54, #60), the
   others are skipped.
 
@@ -417,12 +495,16 @@ Integration, against the library checked out next to it (a beta may not be on Py
 uv run --no-project --python 3.14 \
   --with pytest-homeassistant-custom-component --with ../hikconnect \
   --with av --with numpy --with PyTurboJPEG --with go2rtc-client --with ha-ffmpeg \
+  --with habluetooth==7.1.2 \
   python -m pytest tests --ignore=tests/test_live_e2e.py
 ```
 
+`habluetooth` is pinned to the version Home Assistant 2026.10.4 requires. 10.0.1 lacks
+`recover_adapter`, which the test plugin patches, so every test fails at setup.
+
 `tests/test_live_e2e.py` is not part of the routine run. It uses a fake upstream, no account, but
 it opens real sockets and needs a go2rtc binary and ffmpeg. The CI of the integration runs only
-hassfest.
+hassfest and the HACS action, which checks the Home Assistant Marketplace metadata.
 
 **Changes are verified by testers' debug logs**, not by the maintainer's own devices. So the code
 has to log enough at DEBUG for one log to answer the question: which path was taken, what the

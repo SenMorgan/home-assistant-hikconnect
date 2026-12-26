@@ -284,7 +284,51 @@ async def test_describe_retry_keeps_stream(hass: HomeAssistant, socket_enabled):
             assert (await client.request("DESCRIBE"))[0] == 503
         async with _client(url) as client:
             assert (await client.request("DESCRIBE"))[0] == 200
-    api.live_stream.assert_called_once()
+        api.live_stream.assert_called_once()
+
+        # issue #91: the codec is known now, the first frame is not waited for again
+        for _ in range(50):
+            if camera._producer is None:
+                break
+            await asyncio.sleep(0.1)
+        assert camera._producer is None
+        async with _client(url) as client:
+            status, _, body = await client.request("DESCRIBE")
+            assert status == 200
+            assert "H264/90000" in body
+            await client.request("SETUP", url + "/trackID=0", "Transport: RTP/AVP/TCP;unicast;interleaved=0-1")
+            await client.request("PLAY")
+            channel, rtp = await client.packet()
+            assert channel == 0 and rtp[1] & 0x7F == 96
+
+
+async def test_codec_stored(hass: HomeAssistant, socket_enabled):
+    """The codec survives a restart, a stale one disconnects the client and its retry is right."""
+    api = _api()
+    entry = await _setup(hass, api)
+    camera, url = await _source(hass)
+    async with _client(url) as client:
+        assert (await client.request("DESCRIBE"))[0] == 200
+    assert camera.codec == "h264"
+    with patch("custom_components.hikconnect.HikConnect", return_value=api):
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+    camera, url = await _source(hass)
+    assert camera.codec == "h264"
+
+    camera.codec = "h265"  # the device settings changed
+    transport = "Transport: RTP/AVP/TCP;unicast;interleaved=0-1"
+    async with _client(url) as client:
+        status, _, body = await client.request("DESCRIBE")
+        assert status == 200 and "H265/90000" in body
+        await client.request("SETUP", url + "/trackID=0", transport)
+        await client.request("PLAY")
+        async with asyncio.timeout(5):
+            while await client.reader.read(65536):
+                pass  # RTCP until the first frame, then closed
+    async with _client(url) as client:
+        status, _, body = await client.request("DESCRIBE")
+        assert status == 200 and "H264/90000" in body
 
 
 async def test_two_way_audio_capability(hass: HomeAssistant):

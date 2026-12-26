@@ -154,14 +154,14 @@ async def async_setup_entry(
             shared = _Snapshot()
             sub, main = (
                 HikConnectCamera(
-                    api, entry.entry_id, device_info, camera_info,
+                    api, entry, device_info, camera_info,
                     verification_codes.get(device_info["serial"]) or verification_code,
                     main_stream, shared,
                 )
                 for main_stream in (False, True)
             )
             h264 = HikConnectCamera(
-                api, entry.entry_id, device_info, camera_info, verification_code,
+                api, entry, device_info, camera_info, verification_code,
                 False, shared, transcode_of=sub,
             )
             new_entities += [sub, main, h264]
@@ -206,7 +206,7 @@ class HikConnectCamera(Camera):
     def __init__(
         self,
         api: HikConnect,
-        entry_id: str,
+        entry: ConfigEntry,
         device_info: dict,
         camera_info: dict,
         verification_code: str | None,
@@ -218,6 +218,7 @@ class HikConnectCamera(Camera):
         self._main_stream = main_stream
         self._transcode_of = transcode_of
         self._api = api
+        self._entry = entry
         self._device_info = device_info
         self._camera_info = camera_info
         self._verification_code = verification_code
@@ -225,7 +226,7 @@ class HikConnectCamera(Camera):
         self.token = secrets.token_urlsafe()
         suffix = "t" if transcode_of else ("m" if main_stream else "")
         self.stream_path = (
-            f"{entry_id}/{device_info['serial']}/{camera_info['channel_number']}{suffix}"
+            f"{entry.entry_id}/{device_info['serial']}/{camera_info['channel_number']}{suffix}"
         )
         self._queues: set[asyncio.Queue] = set()
         self._producer: asyncio.Task | None = None
@@ -257,6 +258,11 @@ class HikConnectCamera(Camera):
         self._attr_unique_id = "-".join(
             (DOMAIN, device_info["id"], camera_info["id"], "camera")
         ) + ("-h264" if transcode_of else ("-main" if main_stream else ""))
+        # of the last live stream, the RTSP server describes the stream before its first frame;
+        # the transcoded copy is always H.264
+        self.codec: str | None = (
+            "h264" if transcode_of else entry.data.get("codecs", {}).get(self._attr_unique_id)
+        )
         # cameras with locks have their own HA device, see __init__.py
         if device_info["locks"].get(camera_info["channel_number"], 0):
             identifier = device_info["id"] + "-" + camera_info["id"]
@@ -407,6 +413,12 @@ class HikConnectCamera(Camera):
                 verification_code=self._verification_code,
             ):
                 count += 1
+                if frame.codec != self.codec:
+                    self.codec = frame.codec
+                    codecs = {**self._entry.data.get("codecs", {}), self.unique_id: frame.codec}
+                    self.hass.config_entries.async_update_entry(
+                        self._entry, data={**self._entry.data, "codecs": codecs}
+                    )
                 if frame.keyframe and (params := parameter_sets(frame.codec, frame.data)):
                     self.parameter_sets = params
                 if count == 1:
@@ -569,4 +581,7 @@ class HikConnectCamera(Camera):
             self._producer.cancel()
             self._producer = None
         self._send(None)
+        # HA does not stop the stream worker of a removed camera, it would retry the old URL
+        if self.stream:
+            await self.stream.stop()
         await super().async_will_remove_from_hass()

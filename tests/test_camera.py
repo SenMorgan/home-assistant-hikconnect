@@ -273,6 +273,13 @@ async def test_h264_stream_source(hass: HomeAssistant, socket_enabled):
     assert (image.width, image.height) == (1024, 576)
 
 
+async def test_h264_codec_known_before_first_frame(hass: HomeAssistant):
+    """The RTSP server describes the transcoded copy at once, whatever the camera sends."""
+    await _setup(hass, _api())
+    assert _camera(hass, "t").codec == "h264"
+    assert _camera(hass).codec is None, "the original one learns it from the first stream"
+
+
 async def test_verification_code_per_device(hass: HomeAssistant):
     api = _api()
     entry = await _setup(hass, api, verification_codes={"D1": "DEVICE"})
